@@ -54,6 +54,9 @@ export default class CallHandler {
   }
 
   static getBrowserPackage(userAgent: string): string | null {
+    if (/comet/i.test(userAgent)) {
+      return "ai.perplexity.comet";
+    }
     if (/samsungbrowser/i.test(userAgent)) {
       return "com.sec.android.app.sbrowser";
     }
@@ -82,6 +85,34 @@ export default class CallHandler {
   }
 
   /**
+   * Navigate to a URL.
+   *
+   * For `intent:` URLs (used on Android to escape the PWA shell and open the
+   * system browser), we synthesize and click a hidden anchor instead of
+   * assigning `window.location.href`. From a standalone PWA, Chrome intercepts
+   * a location change to an `intent:` URL and reuses the Chrome Custom Tab
+   * (CCT) surface — the thin "custom bar" that requires a tap to reach the
+   * real browser. Per Chrome's docs, an intent will only launch an external
+   * app when initiated from a user gesture; an anchor click counts as one,
+   * whereas a bare `location.href =` assignment after async work does not.
+   * This routes the intent through Chrome's normal browser launch path so the
+   * `package` parameter resolves to the full browser instead of the Custom Tab.
+   */
+  static navigate(url: string) {
+    if (/^intent:/i.test(url)) {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.rel = "noopener";
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      window.setTimeout(() => anchor.remove(), 0);
+      return;
+    }
+    window.location.href = url;
+  }
+
+  /**
    * Open an external URL from standalone PWA mode in the system browser when possible.
    *
    * Android uses an intent URL. iOS 17+ can use the undocumented x-safari-https/http
@@ -102,12 +133,27 @@ export default class CallHandler {
         if (scheme === "https" || scheme === "http") {
           const rest = redirectUrl.substring(targetUrl.protocol.length + 2);
           const pkg = this.getBrowserPackage(navigator.userAgent);
-          const pkgParam = pkg ? `;package=${pkg}` : "";
-          const intentUrl = `intent://${rest}#Intent;scheme=${scheme};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE${pkgParam};end`;
-          window.location.href = intentUrl;
+
+          // Target the active browser's package explicitly so the intent
+          // resolves to that browser rather than staying inside the PWA shell.
+          // We deliberately do NOT set `component`: Chrome strips it from
+          // untrusted web intents for security, and leaving `package` alone
+          // gives the most reliable resolution. The real key to escaping the
+          // Chrome Custom Tab ("custom bar") is that this intent is dispatched
+          // via an anchor click (see `navigate()`), which preserves the user
+          // gesture that Chrome requires to launch the full browser app.
+          let intentParams = ";launchFlags=0x10000000";
+          if (pkg) {
+            intentParams += `;package=${pkg}`;
+          }
+
+          const fallbackUrlParam = `;S.browser_fallback_url=${encodeURIComponent(redirectUrl)}`;
+          const intentUrl = `intent://${rest}#Intent;scheme=${scheme};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE${intentParams}${fallbackUrlParam};end`;
+
+          this.navigate(intentUrl);
           return true;
         }
-        window.location.href = redirectUrl;
+        this.navigate(redirectUrl);
         return true;
       } catch {
         return false;
@@ -119,10 +165,11 @@ export default class CallHandler {
         const targetUrl = new URL(redirectUrl);
         const protocol = targetUrl.protocol.replace(/:$/, "");
         if (protocol === "https" || protocol === "http") {
-          window.location.href = redirectUrl.replace(/^(https?):/, "x-safari-$1:");
+          const safariUrl = redirectUrl.replace(/^(https?):/, "x-safari-$1:");
+          this.navigate(safariUrl);
           return true;
         }
-        window.location.href = redirectUrl;
+        this.navigate(redirectUrl);
         return true;
       } catch {
         return false;
